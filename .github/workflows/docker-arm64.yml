@@ -44,7 +44,10 @@ jobs:
         with:
           persist-credentials: false
           fetch-depth: 0
-
+          
+      - name: Fetch upstream tags
+        run: git fetch --tags --force https://github.com/dani-garcia/vaultwarden.git
+        
       - name: Determine image metadata
         run: |
           IMAGE_REPO="ghcr.io/${GITHUB_REPOSITORY,,}"
