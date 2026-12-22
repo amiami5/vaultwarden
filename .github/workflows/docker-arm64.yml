@@ -7,9 +7,8 @@ concurrency:
   cancel-in-progress: true
 
 on:
-  push:
-    branches:
-      - main
+  schedule:
+    - cron: "0 18 * * *" # 毎日 JST 03:00
   workflow_dispatch:
 
 defaults:
@@ -17,16 +16,63 @@ defaults:
     shell: bash
 
 jobs:
+  check:
+    name: Check latest upstream release
+    runs-on: ubuntu-latest
+    permissions:
+      packages: read
+    outputs:
+      version: ${{ steps.latest.outputs.version }}
+      should_build: ${{ steps.exists.outputs.should_build }}
+
+    steps:
+      - name: Get latest release tag from dani-garcia/vaultwarden
+        id: latest
+        run: |
+          TAG="$(curl -fsSL https://api.github.com/repos/dani-garcia/vaultwarden/releases/latest | jq -r '.tag_name')"
+          if [[ -z "${TAG}" || "${TAG}" == "null" ]]; then
+            echo "Failed to resolve latest upstream release tag." >&2
+            exit 1
+          fi
+          echo "Latest upstream tag: ${TAG}"
+          echo "version=${TAG}" >> "${GITHUB_OUTPUT}"
+
+      - name: Login to GitHub Container Registry
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Check if image tag already exists
+        id: exists
+        env:
+          TAG: ${{ steps.latest.outputs.version }}
+        run: |
+          IMAGE_REPO="ghcr.io/${GITHUB_REPOSITORY,,}"
+          if docker buildx imagetools inspect "${IMAGE_REPO}:${TAG}" >/dev/null 2>&1; then
+            echo "Image ${IMAGE_REPO}:${TAG} already exists. Skipping build."
+            echo "should_build=false" >> "${GITHUB_OUTPUT}"
+          else
+            echo "Image ${IMAGE_REPO}:${TAG} not found. Will build."
+            echo "should_build=true" >> "${GITHUB_OUTPUT}"
+          fi
+
   docker-build:
     name: Build Vaultwarden (debian / arm64)
+    needs: check
+    if: needs.check.outputs.should_build == 'true'
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 120
     permissions:
       contents: read
       packages: write
+    outputs:
+      commit: ${{ steps.meta.outputs.commit }}
+      image_repo: ${{ steps.meta.outputs.image_repo }}
     env:
-      SOURCE_COMMIT: ${{ github.sha }}
-      SOURCE_REPOSITORY_URL: "https://github.com/${{ github.repository }}"
+      SOURCE_VERSION: ${{ needs.check.outputs.version }}
+      SOURCE_REPOSITORY_URL: "https://github.com/dani-garcia/vaultwarden"
 
     steps:
       - name: Setup Docker Buildx
@@ -39,27 +85,23 @@ jobs:
           driver-opts: |
             network=host
 
-      - name: Checkout
+      - name: Checkout upstream release tag
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          repository: dani-garcia/vaultwarden
+          ref: ${{ needs.check.outputs.version }}
           persist-credentials: false
-          fetch-depth: 0
-          
-      - name: Fetch upstream tags
-        run: git fetch --tags --force https://github.com/dani-garcia/vaultwarden.git
-        
-      - name: Determine image metadata
+          fetch-depth: 1
+
+      - name: Resolve commit and image metadata
+        id: meta
         run: |
           IMAGE_REPO="ghcr.io/${GITHUB_REPOSITORY,,}"
+          SOURCE_COMMIT="$(git rev-parse HEAD)"
           echo "IMAGE_REPO=${IMAGE_REPO}" | tee -a "${GITHUB_ENV}"
-
-          GIT_EXACT_TAG="$(git describe --tags --abbrev=0 --exact-match 2>/dev/null || true)"
-          if [[ -n "${GIT_EXACT_TAG}" ]]; then
-            echo "SOURCE_VERSION=${GIT_EXACT_TAG}" | tee -a "${GITHUB_ENV}"
-          else
-            GIT_LAST_TAG="$(git describe --tags --abbrev=0 2>/dev/null || echo '0.0.0')"
-            echo "SOURCE_VERSION=${GIT_LAST_TAG}-${SOURCE_COMMIT:0:8}" | tee -a "${GITHUB_ENV}"
-          fi
+          echo "SOURCE_COMMIT=${SOURCE_COMMIT}" | tee -a "${GITHUB_ENV}"
+          echo "image_repo=${IMAGE_REPO}" >> "${GITHUB_OUTPUT}"
+          echo "commit=${SOURCE_COMMIT}" >> "${GITHUB_OUTPUT}"
 
       - name: Login to GitHub Container Registry
         uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
@@ -90,3 +132,59 @@ jobs:
           docker buildx imagetools create \
             -t "${IMAGE_REPO}:${SOURCE_VERSION}" \
             "${IMAGE_REPO}:latest"
+
+  notify:
+    name: Create notification issue
+    needs: [check, docker-build]
+    if: needs.check.outputs.should_build == 'true' && needs.docker-build.result == 'success'
+    runs-on: ubuntu-latest
+    permissions:
+      issues: write
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      SOURCE_VERSION: ${{ needs.check.outputs.version }}
+      SOURCE_COMMIT: ${{ needs.docker-build.outputs.commit }}
+      IMAGE_REPO: ${{ needs.docker-build.outputs.image_repo }}
+      LABEL_NAME: arm64-build
+
+    steps:
+      - name: Ensure notification label exists
+        run: |
+          gh label create "${LABEL_NAME}" \
+            --repo "${GITHUB_REPOSITORY}" \
+            --color "0E8A16" \
+            --description "Automated ARM64 Docker image build notifications" \
+            --force
+
+      - name: Close previous notification issues
+        run: |
+          gh issue list \
+            --repo "${GITHUB_REPOSITORY}" \
+            --label "${LABEL_NAME}" \
+            --state open \
+            --json number \
+            --jq '.[].number' | while read -r ISSUE_NUMBER; do
+            if [[ -n "${ISSUE_NUMBER}" ]]; then
+              gh issue close "${ISSUE_NUMBER}" \
+                --repo "${GITHUB_REPOSITORY}" \
+                --comment "Superseded by ${SOURCE_VERSION}"
+            fi
+          done
+
+      - name: Create issue for new build
+        run: |
+          BODY="$(cat <<EOF
+          New Vaultwarden ARM64 image has been built and pushed.
+
+          - **Version:** \`${SOURCE_VERSION}\`
+          - **Commit:** \`${SOURCE_COMMIT}\`
+          - **Image:** \`${IMAGE_REPO}:${SOURCE_VERSION}\`
+          - **Latest:** \`${IMAGE_REPO}:latest\`
+          - **Upstream Release:** https://github.com/dani-garcia/vaultwarden/releases/tag/${SOURCE_VERSION}
+          EOF
+          )"
+          gh issue create \
+            --repo "${GITHUB_REPOSITORY}" \
+            --title "Vaultwarden ARM64 built: ${SOURCE_VERSION}" \
+            --label "${LABEL_NAME}" \
+            --body "${BODY}"
