@@ -171,7 +171,7 @@ jobs:
             fi
           done
 
-      - name: Create issue for new build
+      - name: Create and close issue for new build
         run: |
           BODY="$(cat <<EOF
           New Vaultwarden ARM64 image has been built and pushed.
@@ -183,8 +183,12 @@ jobs:
           - **Upstream Release:** https://github.com/dani-garcia/vaultwarden/releases/tag/${SOURCE_VERSION}
           EOF
           )"
-          gh issue create \
+          ISSUE_URL="$(gh issue create \
             --repo "${GITHUB_REPOSITORY}" \
             --title "Vaultwarden ARM64 built: ${SOURCE_VERSION}" \
             --label "${LABEL_NAME}" \
-            --body "${BODY}"
+            --body "${BODY}")"
+          echo "Created issue: ${ISSUE_URL}"
+          gh issue close "${ISSUE_URL}" \
+            --repo "${GITHUB_REPOSITORY}" \
+            --reason completed
