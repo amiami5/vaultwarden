@@ -8,7 +8,7 @@ concurrency:
 
 on:
   schedule:
-    - cron: "0 18 * * *" # 毎日 JST 03:00
+    - cron: "25 21 * * *" # 毎日 JST 03:00
   workflow_dispatch:
 
 defaults:
